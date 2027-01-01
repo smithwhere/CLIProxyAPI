@@ -261,21 +261,13 @@ jobs:
             core.setOutput("synced", String(syncedTags.length > 0));
             core.setOutput("summary", syncedTags.join(", "));
             core.setOutput("skipped_drafts", skippedDraftTags.join(", "));
-            core.setOutput("release_count", String(syncedTags.length));
 
-      - name: 报告未同步的手动草稿
-        if: steps.sync.outputs.skipped_drafts != ''
-        env:
-          SKIPPED_DRAFTS: ${{ steps.sync.outputs.skipped_drafts }}
-        run: |
-          echo "::error::未同步以下手动草稿版本：$SKIPPED_DRAFTS"
-          exit 1
-
-      - name: 同步上游仓库代码
+      - name: Sync fork with upstream
         id: sync_fork
-        if: success() && steps.sync.outcome == 'success' && steps.sync.outputs.skipped_drafts == ''
+        if: success()
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
+          # Use the same branch that received the synchronized Releases.
           SYNC_TARGET_BRANCH: ${{ github.ref_name }}
         with:
           github-token: ${{ secrets.SYNC_TOKEN }}
@@ -288,16 +280,27 @@ jobs:
               throw new Error("无法确定同步分支，请检查 GitHub Actions 的 ref 配置。");
             }
 
-            await github.rest.repos.mergeUpstream({
+            console.log(`正在同步上游仓库代码：${owner}/${repo}:${branch}...`);
+            const response = await github.request("POST /repos/{owner}/{repo}/merge-upstream", {
               owner,
               repo,
-              branch
+              branch,
+              headers: { "X-GitHub-Api-Version": "2022-11-28" }
             });
+            const mergeType = response.data?.merge_type;
+            const message = mergeType === "merge"
+              ? "已成功拉取并合并上游仓库的更新。"
+              : mergeType === "fast-forward"
+                ? "已成功拉取并快进同步上游仓库的更新。"
+                : mergeType === "none"
+                  ? "上游仓库代码已是最新。"
+                  : "上游仓库代码同步成功。";
+            console.log(`上游仓库代码同步成功。${message}`);
             core.setOutput("synced", "true");
-            console.log("上游仓库代码同步成功。");
+            core.setOutput("summary", message);
 
-      - name: 发送同步成功邮件
-        if: success() && steps.sync.outcome == 'success' && steps.sync_fork.outcome == 'success'
+      - name: Send sync notification email
+        if: steps.sync.outputs.synced == 'true' && steps.sync_fork.outputs.synced == 'true'
         uses: dawidd6/action-send-mail@v9
         with:
           server_address: smtp.qq.com
@@ -305,10 +308,19 @@ jobs:
           secure: true
           username: 317718961@qq.com
           password: ${{ secrets.QQ_SMTP_AUTH_CODE }}
-          subject: 仓库版本发布与上游代码同步完成
+          subject: ${{ github.event.repository.name }} Releases 及上游代码同步完成
           to: any@phone.eu.org
           from: 317718961@qq.com
           body: |
-            仓库版本发布同步已完成。
-            本次同步版本数量：${{ steps.sync.outputs.release_count }}
+            ${{ github.event.repository.name }} Releases 同步已完成。
+            本次同步版本：${{ steps.sync.outputs.summary }}
             上游仓库代码同步成功。
+            同步结果：${{ steps.sync_fork.outputs.summary }}
+
+      - name: Report skipped manual drafts
+        if: steps.sync.outputs.skipped_drafts != ''
+        env:
+          SKIPPED_DRAFTS: ${{ steps.sync.outputs.skipped_drafts }}
+        run: |
+          echo "::error::未同步以下手动草稿 Release：$SKIPPED_DRAFTS"
+          exit 1
